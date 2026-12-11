@@ -124,8 +124,14 @@ var SendQueue = class {
         }
       } catch (err) {
         if (isTimeout(err)) {
-          await this.store.ledgerAdd(target.id, job.itemKey, null, true);
-          result = { status: "unknown", reason: "send-timed-out", detail: err.message };
+          const found = await this.confirmFromHistory(job, target).catch(() => null);
+          if (found) {
+            await this.store.ledgerAdd(target.id, job.itemKey, found.id ?? null, false);
+            result = { status: "sent", messageId: found.id ?? null, note: "confirmed-from-group-history-after-timeout" };
+          } else {
+            await this.store.ledgerAdd(target.id, job.itemKey, null, true);
+            result = { status: "unknown", reason: "send-timed-out", detail: err.message };
+          }
         } else {
           result = { status: "failed", reason: err.message };
         }
@@ -156,6 +162,12 @@ var SendQueue = class {
     const hit = recent.find((m) => normalizeText(m.body).includes(needle));
     if (hit) return { blocked: true, reason: "already-present-in-group" };
     return { blocked: false, note: `checked ${recent.length} recent messages` };
+  }
+  async confirmFromHistory(job, target) {
+    const needle = gateNeedle(job.item);
+    if (!needle) return null;
+    const recent = await this.waha.recentMessages(target.id, 10);
+    return recent.find((m) => m.fromMe !== false && normalizeText(m.body).includes(needle)) ?? null;
   }
   deliver(job, target) {
     const item = job.item;
@@ -557,7 +569,7 @@ function normalizeGroup(g) {
   return { id: groupId(g), name: groupName(g), size: groupSize(g) };
 }
 var Waha = class {
-  constructor({ url, apiKey, session = "default", fetchImpl = globalThis.fetch, timeoutMs = 6e4, sendTimeoutMs = 18e4 }) {
+  constructor({ url, apiKey, session = "default", fetchImpl = globalThis.fetch, timeoutMs = 6e4, sendTimeoutMs = 3e5 }) {
     this.url = String(url || "").replace(/\/+$/, "");
     this.apiKey = apiKey;
     this.session = session;
