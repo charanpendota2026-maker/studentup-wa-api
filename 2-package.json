@@ -1,0 +1,13 @@
+{
+  "name": "studentup-wa-api",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Paced, de-duplicated WhatsApp group sending in front of WAHA",
+  "engines": { "node": ">=20" },
+  "scripts": { "start": "node server.js" },
+  "dependencies": {
+    "express": "^5.1.0",
+    "pg": "^8.16.3"
+  }
+}
