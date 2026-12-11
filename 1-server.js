@@ -40,6 +40,11 @@ function resolveTargets(groups, wanted) {
 
 // src/queue.js
 import crypto from "node:crypto";
+function isTimeout(err) {
+  const name = err?.name ?? "";
+  const msg = String(err?.message ?? "");
+  return name === "TimeoutError" || name === "AbortError" || /aborted due to timeout|timed out/i.test(msg);
+}
 function normalizeText(s) {
   return String(s ?? "").normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
 }
@@ -100,22 +105,30 @@ var SendQueue = class {
       const target = job.targets[i];
       let result;
       try {
+        const prior = await this.store.ledgerStatus(target.id, job.itemKey);
         if (job.dryRun) {
           result = { status: "dry-run" };
-        } else if (await this.store.ledgerHas(target.id, job.itemKey)) {
+        } else if (prior === "sent") {
           result = { status: "skipped", reason: "already-sent-to-this-group" };
+        } else if (prior === "unconfirmed" && !job.force) {
+          result = { status: "skipped", reason: "previous-attempt-unconfirmed" };
         } else {
           const gate = await this.gate(job, target);
           if (gate.blocked) {
             result = { status: "skipped", reason: gate.reason };
           } else {
             const sent = await this.deliver(job, target);
-            await this.store.ledgerAdd(target.id, job.itemKey, sent?.id ?? null);
+            await this.store.ledgerAdd(target.id, job.itemKey, sent?.id ?? null, false);
             result = { status: "sent", messageId: sent?.id ?? null, gate: gate.note };
           }
         }
       } catch (err) {
-        result = { status: "failed", reason: err.message };
+        if (isTimeout(err)) {
+          await this.store.ledgerAdd(target.id, job.itemKey, null, true);
+          result = { status: "unknown", reason: "send-timed-out", detail: err.message };
+        } else {
+          result = { status: "failed", reason: err.message };
+        }
       }
       job.results.push({ group: target.name, id: target.id, ...result, at: (/* @__PURE__ */ new Date()).toISOString() });
       job.cursor = i + 1;
@@ -125,7 +138,9 @@ var SendQueue = class {
         await this.sleep(this.gap());
       }
     }
-    job.status = job.results.some((r) => r.status === "failed") ? "done_with_errors" : "done";
+    const bad = job.results.some((r) => r.status === "failed");
+    const unsure = job.results.some((r) => r.status === "unknown");
+    job.status = bad || unsure ? "done_with_errors" : "done";
     await this.store.saveJob(job);
     return job;
   }
@@ -310,6 +325,7 @@ code{background:#f4f4f4;padding:2px 6px;border-radius:4px}.muted{color:#666;font
       results: [],
       status: "queued",
       dryRun: Boolean(req.body?.dryRun),
+      force: Boolean(req.body?.force),
       createdAt: (/* @__PURE__ */ new Date()).toISOString()
     };
     await store2.saveJob(job);
@@ -381,8 +397,13 @@ var MemoryStore = class {
   async ledgerHas(groupId2, itemKey) {
     return this.ledger.has(`${groupId2}|${itemKey}`);
   }
-  async ledgerAdd(groupId2, itemKey, messageId) {
-    this.ledger.set(`${groupId2}|${itemKey}`, { messageId, at: (/* @__PURE__ */ new Date()).toISOString() });
+  async ledgerStatus(groupId2, itemKey) {
+    const row = this.ledger.get(`${groupId2}|${itemKey}`);
+    if (!row) return null;
+    return row.unconfirmed ? "unconfirmed" : "sent";
+  }
+  async ledgerAdd(groupId2, itemKey, messageId, unconfirmed = false) {
+    this.ledger.set(`${groupId2}|${itemKey}`, { messageId, unconfirmed, at: (/* @__PURE__ */ new Date()).toISOString() });
   }
   async saveJob(job) {
     this.jobs.set(job.id, structuredClone(job));
@@ -435,6 +456,7 @@ var PgStore = class {
         key text primary key,
         value jsonb not null
       );
+      alter table su_ledger add column if not exists unconfirmed boolean not null default false;
     `);
   }
   async close() {
@@ -444,11 +466,16 @@ var PgStore = class {
     const r = await this.pool.query("select 1 from su_ledger where group_id=$1 and item_key=$2", [groupId2, itemKey]);
     return r.rowCount > 0;
   }
-  async ledgerAdd(groupId2, itemKey, messageId) {
+  async ledgerStatus(groupId2, itemKey) {
+    const r = await this.pool.query("select unconfirmed from su_ledger where group_id=$1 and item_key=$2", [groupId2, itemKey]);
+    if (!r.rowCount) return null;
+    return r.rows[0].unconfirmed ? "unconfirmed" : "sent";
+  }
+  async ledgerAdd(groupId2, itemKey, messageId, unconfirmed = false) {
     await this.pool.query(
-      `insert into su_ledger (group_id, item_key, message_id) values ($1,$2,$3)
-       on conflict (group_id, item_key) do nothing`,
-      [groupId2, itemKey, messageId ?? null]
+      `insert into su_ledger (group_id, item_key, message_id, unconfirmed) values ($1,$2,$3,$4)
+       on conflict (group_id, item_key) do update set unconfirmed=excluded.unconfirmed, message_id=coalesce(excluded.message_id, su_ledger.message_id)`,
+      [groupId2, itemKey, messageId ?? null, Boolean(unconfirmed)]
     );
   }
   async saveJob(job) {
@@ -530,12 +557,13 @@ function normalizeGroup(g) {
   return { id: groupId(g), name: groupName(g), size: groupSize(g) };
 }
 var Waha = class {
-  constructor({ url, apiKey, session = "default", fetchImpl = globalThis.fetch, timeoutMs = 6e4 }) {
+  constructor({ url, apiKey, session = "default", fetchImpl = globalThis.fetch, timeoutMs = 6e4, sendTimeoutMs = 18e4 }) {
     this.url = String(url || "").replace(/\/+$/, "");
     this.apiKey = apiKey;
     this.session = session;
     this.fetchImpl = fetchImpl;
     this.timeoutMs = timeoutMs;
+    this.sendTimeoutMs = sendTimeoutMs;
   }
   async request(path, { method = "GET", body, timeoutMs } = {}) {
     const res = await this.fetchImpl(`${this.url}${path}`, {
@@ -608,7 +636,8 @@ var Waha = class {
         text,
         linkPreview,
         linkPreviewHighQuality: highQualityPreview
-      }
+      },
+      timeoutMs: this.sendTimeoutMs
     });
   }
   sendFile(chatId, { url, fileName, mimetype, caption }) {
@@ -617,13 +646,15 @@ var Waha = class {
     if (mimetype) file.mimetype = mimetype;
     return this.request("/api/sendFile", {
       method: "POST",
-      body: { session: this.session, chatId, file, caption: caption ?? void 0 }
+      body: { session: this.session, chatId, file, caption: caption ?? void 0 },
+      timeoutMs: this.sendTimeoutMs
     });
   }
   sendPoll(chatId, { question, options, selectableCount = 1 }) {
     return this.request("/api/sendPoll", {
       method: "POST",
-      body: { session: this.session, chatId, poll: { name: question, options, multipleAnswers: selectableCount > 1, selectableCount } }
+      body: { session: this.session, chatId, poll: { name: question, options, multipleAnswers: selectableCount > 1, selectableCount } },
+      timeoutMs: this.sendTimeoutMs
     });
   }
   async requestPairingCode(phoneNumber) {
