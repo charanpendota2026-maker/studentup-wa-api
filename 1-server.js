@@ -314,14 +314,40 @@ code{background:#f4f4f4;padding:2px 6px;border-radius:4px}.muted{color:#666;font
       res.status(502).json({ error: err.message });
     }
   });
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const waitForGroups = async () => {
+    const deadline = Date.now() + (cfg2.groupsWaitMs ?? 9e4);
+    let lastError = null;
+    let attempt = 0;
+    for (; ; ) {
+      attempt += 1;
+      try {
+        const list = await waha2.groups();
+        if (list.length) {
+          if (attempt > 1) log2(`group list ready after ${attempt} attempts (${list.length} groups)`);
+          return { groups: list, error: null, attempts: attempt };
+        }
+      } catch (err) {
+        lastError = err;
+      }
+      if (Date.now() >= deadline) {
+        return { groups: [], error: lastError, attempts: attempt };
+      }
+      await sleep(cfg2.groupsPollMs ?? 5e3);
+    }
+  };
   const startJob = async (req, res, kind, item, groups) => {
     const names = asList(groups).map((g) => String(g).trim()).filter(Boolean);
     if (!names.length) return res.status(400).json({ error: "groups is required (exact group name, or a list of them)" });
-    let all;
-    try {
-      all = await waha2.groups();
-    } catch (err) {
-      return res.status(502).json({ error: `could not read the group list from WhatsApp: ${err.message}` });
+    const waited = await waitForGroups();
+    const all = waited.groups;
+    if (!all.length) {
+      return res.status(503).json({
+        error: "group-list-empty",
+        message: "WhatsApp has not returned the group list yet (a cold start takes a minute or two). Nothing was sent; retry shortly.",
+        attempts: waited.attempts,
+        lastError: waited.error ? waited.error.message : null
+      });
     }
     const { targets, problems } = resolveTargets(all, names);
     if (problems.length) {
@@ -698,7 +724,9 @@ var cfg = {
   databaseUrl: process.env.DATABASE_URL || "",
   minGapMs: Number(process.env.MIN_GAP_MS ?? 3e4),
   maxGapMs: Number(process.env.MAX_GAP_MS ?? 4e4),
-  gateLookback: Number(process.env.GATE_LOOKBACK ?? 30)
+  gateLookback: Number(process.env.GATE_LOOKBACK ?? 30),
+  groupsWaitMs: Number(process.env.GROUPS_WAIT_MS ?? 9e4),
+  groupsPollMs: Number(process.env.GROUPS_POLL_MS ?? 5e3)
 };
 var log = (...args) => console.log((/* @__PURE__ */ new Date()).toISOString(), ...args);
 var store = createStore({ databaseUrl: cfg.databaseUrl });
